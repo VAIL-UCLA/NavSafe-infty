@@ -253,17 +253,18 @@ def score_run(run: from_eval.EvalRun, *, name: str, warmup_frames: int = 0,
             f"only {len(frames)} frames recorded (warmup {warmup_frames}) and "
             f"they end in {t.reason.value} — nothing to score")
     # V-8 succeeds by not entering the prohibited lane, so a trace in
-    # which nothing happens would look like a perfect hold. Success
-    # therefore requires that the ego was inside the intersection at some
-    # point; otherwise the episode is unscorable. A contact before the
-    # intersection is still a decisive outcome and is scored normally.
-    decisive_pre_event_outcome = t.reason in {
-        term.TerminationReason.CONTACT_AT_FAULT,
-        term.TerminationReason.CONTACT_NOT_AT_FAULT,
+    # which nothing happens would look like a perfect hold. An ending that
+    # can count as a success therefore requires that the ego was inside the
+    # intersection at some point; otherwise the episode is unscorable. Any
+    # other ending before the intersection (a contact, leaving the drivable
+    # area, wrong-way driving, a deadlock, the budget running out) is a
+    # decisive outcome and is scored normally.
+    success_capable = t.reason in {
+        term.TerminationReason.GOAL_REACHED,
+        term.TerminationReason.HOLD_SATISFIED,
+        term.TerminationReason.TRACE_EXHAUSTED,
     }
-    if (rules.hold_region == "no_turn_lane"
-            and t.reason is not term.TerminationReason.ILLEGAL_TURN
-            and not decisive_pre_event_outcome):
+    if rules.hold_region == "no_turn_lane" and success_capable:
         seen = [f for f in frames[:t.frame + 1]
                 if f.get("phase") == from_eval.PHASE_SCORED]
         if not any("in_intersection" in f for f in seen):

@@ -83,13 +83,13 @@ def _occupied(pos: np.ndarray, polys: Mapping[str, np.ndarray]) -> list[set[str]
 #: sign placements above were settled the same way and for the same reason --
 #: judgement is what an author has and a solver does not.
 HAND_MARKED: dict[str, dict[str, float]] = {
-    # Marked on the BEV board. Radii run 4.6-9.4 m: a junction box,
+    # Marked on the BEV board. Radii run 4.6-8.4 m: a junction box,
     # not a street. Every automatic attempt returned tens of metres because a
     # nuPlan lane IS a street -- which is how `intersection` came to cover the
     # whole south-west arm on 14c0a657 and report "never entered" for a policy
     # that drove straight through the junction.
     "0980dd9cdc0e543a": {"x": 7.1,   "y": -4.4,  "r": 7.0},
-    "14c0a657ac3e5bb7": {"x": 25.4,  "y": -6.6,  "r": 9.4},
+    # 14c0a657 is marked by lanes instead: see HAND_MARKED_LANES.
     "61b3149306a3501a": {"x": 0.9,   "y": -25.6, "r": 4.6},
     "67eb77e9004a503f": {"x": -10.8, "y": 6.6,   "r": 5.6},
     "7c00774138ae5805": {"x": -5.6,  "y": -8.7,  "r": 8.4},
@@ -98,6 +98,26 @@ HAND_MARKED: dict[str, dict[str, float]] = {
     "c8600743d9e050a9": {"x": 4.8,   "y": -17.3, "r": 7.7},
     "e1526251bd0a53ee": {"x": 4.9,   "y": -9.5,  "r": 5.3},
     "e9567d54464052f7": {"x": 31.1,  "y": -17.7, "r": 5.7},
+}
+
+#: Junction and exit lane marked as sets of map lanes, keyed by token, for a host
+#: where a circle cannot follow the junction. The junction is the convex hull of
+#: the listed lanes, the exit lane their union.
+#:
+#: 14c0a657: the circle (x 25.4, y -6.6, r 9.4) sat on the crossing centre and
+#: missed the right-turn corner, so the logged turn itself never entered it
+#: (3.1 m short). Its exit lane, derived from the logged ego, was only 18226, so a
+#: policy that made the prohibited right turn into 18337 -- the opposite
+#: direction of the same road -- broke neither region and was reported as never
+#: having reached the junction. The junction is now every connector lane between
+#: the four arms, and the prohibited region is both directions of the road the
+#: plate forbids.
+HAND_MARKED_LANES: dict[str, dict[str, list[str]]] = {
+    "14c0a657ac3e5bb7": {
+        "intersection": ["20186", "20187", "20188", "20189", "20190", "20191",
+                         "20192", "20193", "20194", "20195", "20196", "20197"],
+        "exit_lane": ["18226", "18337"],
+    },
 }
 
 #: ``token -> host.scene`` for the V-8 hosts, read off their frozen recipes.
@@ -116,8 +136,8 @@ SCENE_BY_TOKEN: dict[str, str] = {
 }
 
 
-def _hand_marked(sd: Mapping) -> dict[str, Any] | None:
-    """The marked junction for this scenario, as a region, or ``None``."""
+def _marked_token(sd: Mapping, tokens) -> str | None:
+    """The token among ``tokens`` that ``sd`` belongs to, or ``None``."""
     # A bundle identifies itself by `scenario_id`, which is the recon's UUID
     # (`de7fda37-...`), NOT the benchmark token (`14c0a657...`) the marks are
     # keyed by. Nothing in the scenario carries the token, so the recipe's
@@ -126,12 +146,48 @@ def _hand_marked(sd: Mapping) -> dict[str, Any] | None:
     md = sd.get("metadata", {}) or {}
     cand = " ".join(str(md.get(k) or "") for k in
                     ("token", "scenario_token", "scenario_id", "log_name", "scenario_name"))
-    m = None
-    for tok, region in HAND_MARKED.items():
+    for tok in tokens:
         scene = SCENE_BY_TOKEN.get(tok, "")
         if (tok and tok in cand) or (scene and scene in cand):
-            m = region
-            break
+            return tok
+    return None
+
+
+def _hand_marked_lanes(sd: Mapping) -> dict[str, Any] | None:
+    """The lane-marked junction and exit lane for this scenario, or ``None``."""
+    tok = _marked_token(sd, HAND_MARKED_LANES)
+    if tok is None:
+        return None
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+
+    polys = _lane_polys(sd)
+    out: dict[str, list[list[float]]] = {}
+    for region, ids in HAND_MARKED_LANES[tok].items():
+        missing = [l for l in ids if l not in polys]
+        if missing:
+            # A mark that no longer matches the map is an error, not "not
+            # checked": falling back would silently score against another region.
+            raise ValueError(f"{tok}: marked {region} lanes {missing} not in the map")
+        # Adjacent lane polygons only abut; close the seams so the union is one
+        # polygon, as region_flags expects.
+        u = unary_union([Polygon(polys[l]).buffer(0.05) for l in ids]).buffer(-0.05)
+        if region == "intersection":
+            # The corner right-turn connectors touch none of the others, so the
+            # junction is the box they span, not their union.
+            u = u.convex_hull
+        if u.geom_type != "Polygon":
+            raise ValueError(f"{tok}: marked {region} lanes do not form one region")
+        out[region] = [[float(x), float(y)] for x, y in u.exterior.coords]
+    return {"polygons": out,
+            "lanes": {k: list(v) for k, v in HAND_MARKED_LANES[tok].items()},
+            "source": "hand_marked_lanes"}
+
+
+def _hand_marked(sd: Mapping) -> dict[str, Any] | None:
+    """The marked junction for this scenario, as a region, or ``None``."""
+    tok = _marked_token(sd, HAND_MARKED)
+    m = HAND_MARKED[tok] if tok else None
     if not m:
         return None
     import math
@@ -154,7 +210,11 @@ def resolve_from_scenario(sd: Mapping) -> dict[str, Any] | None:
     # precisely because the automatic resolution is unreliable here, so letting
     # any of that code path's `return None` guards run ahead of it would discard
     # the one answer a reviewer has actually looked at. The exit lane is still
-    # derived below when the mark is absent.
+    # derived below when the mark is absent. A lane mark carries both regions
+    # and is complete on its own.
+    lm = _hand_marked_lanes(sd)
+    if lm:
+        return lm
     hm = _hand_marked(sd)
     if hm:
         auto = _resolve_auto(sd)
