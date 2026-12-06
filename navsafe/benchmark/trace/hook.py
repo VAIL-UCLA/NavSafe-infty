@@ -128,10 +128,12 @@ class TraceHook:
     # --- per-frame -------------------------------------------------------
 
     def on_step(self, *, env, frame: int, ego_state: dict, collision: bool,
-                signal_hold: bool = False) -> None:
+                signal_hold: bool = False, yield_hold: bool = False) -> None:
         """``signal_hold``: the evaluator's "red light ahead on the ego's
-        lane" fact for this frame (EPDMSLiveScorer._signal_hold_live); the
-        deadlock exemption in termination.py reads it from the trace."""
+        lane" fact for this frame (EPDMSLiveScorer._signal_hold_live);
+        ``yield_hold``: its "road user in the ego's path ahead" fact
+        (termination.road_user_in_path). The deadlock exemptions in
+        termination.py read both from the trace."""
         if self._failed:
             return
         try:
@@ -175,7 +177,7 @@ class TraceHook:
                 frame=frame, t_sim_s=frame * self.sim_dt,
                 t_log_us=self._t_log_us(frame),
                 ego=ego, agents=agents, contacts=contacts,
-                signal_hold=bool(signal_hold))
+                signal_hold=bool(signal_hold), yield_hold=bool(yield_hold))
         except Exception as exc:  # noqa: BLE001
             self._failed = True
             logger.error("[navsafe] trace failed at frame %d, tracing disabled "

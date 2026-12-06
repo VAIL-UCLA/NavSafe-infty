@@ -418,6 +418,9 @@ def build_frames(ego_xy: np.ndarray, route_xy: np.ndarray,
         # frames from the deadlock hold; an artifact without the column keeps
         # the plain rule, the same way the live monitor does without it.
         signal_hold = bool(pf.get("TL_HOLD", 0.0) > 0.0)
+        # YIELD_HOLD: the evaluator's "road user in the ego's path ahead" fact
+        # (termination.road_user_in_path), exempted the same way.
+        yield_hold = bool(pf.get("YIELD_HOLD", 0.0) > 0.0)
         # COLL/COLL_AF (written by the evaluator) carry the contact AND its
         # fault, so a not-at-fault contact is recoverable. Runs recorded before
         # those columns existed fall back to EPDMS's NC, which is an at-fault
@@ -471,6 +474,7 @@ def build_frames(ego_xy: np.ndarray, route_xy: np.ndarray,
             "driving_direction_ok": driving_direction_ok,
             "signal_state": signal_state,
             "signal_hold": signal_hold,
+            "yield_hold": yield_hold,
             "agents": rows_agents, "contacts": contacts,
             "min_clearance_m": min_clear if min_clear != float("inf") else float("nan"),
             # Deviation from the logged pose, recorded as facts.

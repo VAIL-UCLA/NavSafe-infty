@@ -27,7 +27,7 @@ from typing import Any
 
 import pyarrow as pa
 
-TRACE_VERSION = "0.2.0"  # 0.2.0: + signal_hold
+TRACE_VERSION = "0.2.0"
 
 # Phase of each frame.  The policy takes over exactly at t_trig (doc II-B).
 PHASE_WARMUP = "warmup"    # ego replays the logged action; not scored
@@ -80,6 +80,10 @@ FRAME_SCHEMA = pa.schema([
     # EPDMSLiveScorer._signal_hold_live), stored because re-deriving it needs
     # the map and the light log, which a trace reader does not have.
     ("signal_hold", pa.bool_()),
+    # The evaluator's "road user in the ego's path ahead" fact
+    # (termination.road_user_in_path): the yield-hold deadlock exemption.
+    # Stored for the same reason as signal_hold; False keeps the plain rule.
+    ("yield_hold", pa.bool_()),
 
     # --- other road users
     ("agents", pa.list_(pa.struct([

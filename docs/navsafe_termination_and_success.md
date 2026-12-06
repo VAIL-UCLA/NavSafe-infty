@@ -26,7 +26,7 @@ the ego do wrong" — everything countable is an infraction (§2.2).
 |---|---|---|---|
 | `goal_reached` | `route.at_goal()` held (§1.3) | yes | yes, `completed=True` |
 | `budget_expired` | nothing else ended it and elapsed scored time ≥ `t_max` | yes | yes, adds `route_timeout` |
-| `deadlock` | ego speed < 0.1 m/s for 5 s continuous | yes | yes, adds `vehicle_blocked` |
+| `deadlock` | ego speed < 0.1 m/s for 5 s continuous; frames waiting at a red light, at a stop line, or for a road user in the ego's path ahead (`yield_hold`) do not count, up to 120 s stationary | yes | yes, adds `vehicle_blocked` |
 | `contact_at_fault` | a contact with `at_fault=True` | yes | yes (contact counted by §2.2) |
 | `contact_not_at_fault` | a contact with `at_fault=False` | **no** | yes — ended, but the contact is not counted |
 | `off_drivable` | frame `on_drivable=False` (EPDMS `DAC < 1.0`, map required) | yes | yes, adds `route_dev` |
@@ -37,6 +37,7 @@ the ego do wrong" — everything countable is an infraction (§2.2).
 
 Thresholds:
 [`DEADLOCK_SPEED_MS = 0.1`, `DEADLOCK_HOLD_S = 5.0`](../navsafe/benchmark/termination.py#L53-L54);
+yield hold: another road user's box within `YIELD_HOLD_AHEAD_M = 15.0` ahead of the ego centre and within ego half width + its half extent + `YIELD_HOLD_MARGIN_M = 0.5` of the straight line along the ego heading or of the logged path ahead ([`road_user_in_path`](../navsafe/benchmark/termination.py)); a road user that has stood still (< 0.2 m/s) for more than `YIELD_HOLD_STILL_MAX_S = 10.0` no longer counts, so a parked car or an actor that stops on the ego's lane is an obstacle, not a yield; the evaluator stores it per frame (`YIELD_HOLD` in `driving_score_summary.csv`, `yield_hold` in the trace);
 [`DDC_HALF_VIOLATION_M = 2.0`, `DDC_FULL_VIOLATION_M = 6.0`](../navsafe/evaluation/scorers/epdms_trajectory_scorer_fast.py#L111-L112)
 (only the full violation terminates; 0.5 is a brush, not an ending).
 `policy_attributed` is

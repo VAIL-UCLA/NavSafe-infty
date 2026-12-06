@@ -277,6 +277,7 @@ class ReactivityTraceRecorder:
         frame_metrics: Mapping[str, Any],
         signal_hold: bool,
         signal_violation: Optional[bool],
+        yield_hold: bool = False,
         episode_done: bool,
     ) -> None:
         dt = float(self.config.sim_dt)
@@ -324,6 +325,9 @@ class ReactivityTraceRecorder:
                 "signal_hold": bool(signal_hold),
                 "signal_violation": signal_violation,
             })
+        if yield_hold:
+            self.tables["safety_events.jsonl"].append({
+                "kind": "yield_hold", "frame": int(frame), "time_s": end})
         if episode_done:
             self.tables["safety_events.jsonl"].append({
                 "kind": "episode_terminal", "frame": int(frame), "time_s": end,

@@ -20,8 +20,9 @@ The rules:
    opposing lane, for example. Such exceptions are declared per event type in
    :mod:`navsafe.benchmark.scenario_rules` and passed in as ``rules``.
 
-Deadlock is speed below 0.1 m/s for 5 s. Frames spent waiting at a red light
-or a stop line do not count towards it.
+Deadlock is speed below 0.1 m/s for 5 s. Frames spent waiting at a red light,
+at a stop line, or for a road user in the ego's path ahead (``yield_hold``) do
+not count towards it.
 """
 
 from __future__ import annotations
@@ -44,12 +45,86 @@ DEADLOCK_HOLD_S = 5.0
 # would never end the episode when no time limit is set. No lawful wait in a
 # 20-30 s scenario lasts two minutes.
 STATIONARY_CEILING_S = 120.0
+# Waiting for a road user is not a deadlock either: a pedestrian group or a
+# delivery robot can take well over 5 s to clear a crosswalk. A frame is a
+# yield hold when another road user's box lies within this distance ahead of
+# the ego centre and within (ego half width + its half extent + margin) of the
+# ego's path: the straight line along the ego heading, or the logged path ahead
+# of the ego (which covers a turn). Bounded by STATIONARY_CEILING_S like the
+# signal hold.
+YIELD_HOLD_AHEAD_M = 15.0
+YIELD_HOLD_MARGIN_M = 0.5
+YIELD_HOLD_PATH_MAX_DEV_M = 4.0  # beyond this the ego is not on the logged path
+# A road user that has stood still this long no longer explains the wait: it
+# blocks the road, and the ego must pass it or the episode is a deadlock. Without
+# this, an inserted actor that stops at its goal on the ego's lane (an R-3
+# crossing ends there) holds the ego until the 120 s ceiling.
+YIELD_HOLD_STILL_SPEED_MPS = 0.2
+YIELD_HOLD_STILL_MAX_S = 10.0
 
 # The drivable-area check fails a frame when one corner of the ego box leaves
 # the lane polygons, which also happens briefly at connector seams. The frame
 # is still scored as off-drivable, but the episode ends only once the
 # condition has held this long.
 OFF_DRIVABLE_HOLD_S = 0.5
+
+
+def road_user_in_path(ego_xy, ego_yaw: float, agents, path_xy=None) -> bool:
+    """Whether another road user is in the ego's path ahead (the yield hold).
+
+    ``agents``: dicts with world ``x``, ``y`` and optionally ``heading``,
+    ``length``, ``width`` and ``still_s`` (how long the road user has stood
+    still; above YIELD_HOLD_STILL_MAX_S it is not counted). ``path_xy``: the
+    logged ego path (N x 2), or None.
+    """
+    import math
+
+    import numpy as np
+
+    from navsafe.core.ego_dims import EGO_WIDTH_M
+
+    ego = np.asarray(ego_xy, dtype=np.float64).reshape(-1)[:2]
+    c, s_ = math.cos(ego_yaw), math.sin(ego_yaw)
+    corridors = [np.stack([ego, ego + YIELD_HOLD_AHEAD_M * np.array([c, s_])])]
+    if path_xy is not None:
+        path = np.asarray(path_xy, dtype=np.float64).reshape(-1, 2)
+        if len(path) >= 2:
+            d = np.linalg.norm(path - ego, axis=1)
+            j = int(np.argmin(d))
+            if d[j] <= YIELD_HOLD_PATH_MAX_DEV_M:
+                ahead = path[j:]
+                arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(ahead, axis=0), axis=1))])
+                k = int(np.searchsorted(arc, YIELD_HOLD_AHEAD_M)) + 1
+                if k >= 2:
+                    corridors.append(ahead[:k])
+    for a in agents:
+        x, y = float(a.get("x", float("nan"))), float(a.get("y", float("nan")))
+        if not (math.isfinite(x) and math.isfinite(y)):
+            continue
+        if float(a.get("still_s") or 0.0) > YIELD_HOLD_STILL_MAX_S:
+            continue  # a parked or arrived road user is an obstacle, not a yield
+        dx, dy = x - ego[0], y - ego[1]
+        if dx * c + dy * s_ <= 0.0 or math.hypot(dx, dy) > YIELD_HOLD_AHEAD_M + 5.0:
+            continue  # behind the ego centre, or far away
+        length = float(a.get("length") or float("nan"))
+        width = float(a.get("width") or float("nan"))
+        length = length if math.isfinite(length) else 0.8
+        width = width if math.isfinite(width) else 0.8
+        heading = float(a.get("heading") or 0.0)
+        heading = heading if math.isfinite(heading) else 0.0
+        p = np.array([x, y])
+        for poly in corridors:
+            seg = np.diff(poly, axis=0)
+            seg_len2 = np.maximum(np.einsum("ij,ij->i", seg, seg), 1e-12)
+            t = np.clip(np.einsum("ij,ij->i", p - poly[:-1], seg) / seg_len2, 0.0, 1.0)
+            foot = poly[:-1] + t[:, None] * seg
+            dist = np.linalg.norm(foot - p, axis=1)
+            i = int(np.argmin(dist))
+            dh = heading - math.atan2(seg[i, 1], seg[i, 0])
+            half_extent = 0.5 * (abs(length * math.sin(dh)) + abs(width * math.cos(dh)))
+            if dist[i] <= 0.5 * EGO_WIDTH_M + half_extent + YIELD_HOLD_MARGIN_M:
+                return True
+    return False
 
 
 class TerminationReason(str, Enum):
@@ -256,11 +331,13 @@ def classify(frames: Sequence[Mapping], *,
         else:
             off_drivable_hold = 0
         # Waiting is not a deadlock. `signal_hold` marks frames with
-        # a red light ahead on the ego's lane. A stop sign sets no
-        # such flag, so within STOP_LINE_ZONE_M of the line a
-        # stationary ego also counts as waiting. A policy that stops
-        # far short of the line is still caught.
-        if f.get("signal_hold", False) or (
+        # a red light ahead on the ego's lane, `yield_hold` frames with
+        # another road user in the ego's path ahead (road_user_in_path).
+        # A stop sign sets no such flag, so within STOP_LINE_ZONE_M of
+        # the line a stationary ego also counts as waiting. A policy that
+        # stops far short of the line, or with nothing in its path, is
+        # still caught.
+        if f.get("signal_hold", False) or f.get("yield_hold", False) or (
                 rules.stop_sign_dwell_s is not None
                 and _rules_mod.near_stop_line(f)):
             hold = 0
@@ -275,7 +352,7 @@ def classify(frames: Sequence[Mapping], *,
         if stationary * dt >= STATIONARY_CEILING_S - dt:
             first(TerminationReason.DEADLOCK, i,
                   f"stationary {STATIONARY_CEILING_S:.0f} s — the signal/"
-                  "stop-line hold exemption is bounded")
+                  "stop-line/yield hold exemption is bounded")
         # One frame of tolerance. When speed is derived from stored
         # positions, the sample at which motion stops still carries
         # the last moving step, so a hold measures one frame shorter
@@ -459,6 +536,7 @@ class LiveMonitor:
         self._path = (np.asarray(log_path_xy, dtype=np.float64).reshape(-1, 2)
                       if log_path_xy is not None else np.empty((0, 2)))
         self._frames: list[dict] = []
+        self._still_s: dict = {}  # road-user id -> seconds it has stood still
         self.termination: Termination | None = None
 
     def deviation_m(self, ego_xy) -> float:
@@ -474,10 +552,31 @@ class LiveMonitor:
         return float(np.min(np.linalg.norm(
             self._path - np.asarray(ego_xy, dtype=np.float64)[:2], axis=1)))
 
+    def road_user_in_path(self, ego_xy, ego_yaw: float, agents) -> bool:
+        """The yield-hold fact for this frame, against the logged path.
+
+        Call once per frame: it also advances each road user's still timer
+        (agents with an ``id`` and a ``speed``).
+        """
+        seen = {}
+        marked = []
+        for a in agents:
+            a = dict(a)
+            key = a.get("id")
+            if key is not None and a.get("speed") is not None:
+                still = float(a["speed"]) < YIELD_HOLD_STILL_SPEED_MPS
+                seen[key] = (self._still_s.get(key, 0.0) + self.dt) if still else 0.0
+                a["still_s"] = seen[key]
+            marked.append(a)
+        self._still_s = seen
+        return road_user_in_path(ego_xy, ego_yaw, marked,
+                                 self._path if self._path.size else None)
+
     def update(self, *, ego_xy, ego_speed: float, on_drivable: bool = True,
                contacts=(), goal_reached: bool = False,
                driving_direction_ok: bool = True,
                signal_hold: bool = False,
+               yield_hold: bool = False,
                lane_id: str | None = None,
                lateral_offset_m: float | None = None,
                dist_to_stopline_m: float | None = None,
@@ -488,7 +587,8 @@ class LiveMonitor:
         (no lane graph, or an older harness) cannot accidentally end every
         episode as wrong-way. ``signal_hold`` (a red light ahead on the ego's
         lane) defaults False, so a caller without the scorer's state fact
-        keeps the plain deadlock rule.
+        keeps the plain deadlock rule. ``yield_hold`` (a road user in the
+        ego's path ahead, :meth:`road_user_in_path`) likewise.
 
         ``lane_id`` / ``lateral_offset_m`` are the columns the C-3 lane-change
         gate reads. They default to None, and a trace with none of them is
@@ -503,6 +603,7 @@ class LiveMonitor:
             "on_drivable": bool(on_drivable),
             "driving_direction_ok": bool(driving_direction_ok),
             "signal_hold": bool(signal_hold),
+            "yield_hold": bool(yield_hold),
             "contacts": list(contacts),
             "ego_dev_m": dev,
             "lane_id": lane_id,

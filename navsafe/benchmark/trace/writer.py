@@ -279,13 +279,14 @@ class TraceWriter:
 
     def on_frame(self, *, frame: int, t_sim_s: float, t_log_us: int,
                  ego: dict, agents: Sequence[dict], contacts: Sequence[dict] = (),
-                 signal_hold: bool = False) -> None:
+                 signal_hold: bool = False, yield_hold: bool = False) -> None:
         from shapely.geometry import Point
 
         r = empty_frame()
         # The evaluator's state fact, not re-derived here (see schema.py):
         # absent means "not checked", which keeps the plain deadlock rule.
         r["signal_hold"] = bool(signal_hold)
+        r["yield_hold"] = bool(yield_hold)
         x, y = float(ego["x"]), float(ego["y"])
         yaw, speed = float(ego.get("yaw", 0.0)), float(ego.get("speed", 0.0))
 

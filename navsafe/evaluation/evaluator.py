@@ -1218,6 +1218,29 @@ class Evaluator:
                 tlc = self._epdms_results[-1].get("traffic_light_compliance")
                 if tlc is not None:
                     signal_violation = float(tlc) < 1.0
+            # Another road user in the ego's path ahead (termination.road_user_in_path):
+            # a standstill behind it is a yield, not a deadlock. Stored next to
+            # signal_hold so a post-hoc re-score applies the same exemption.
+            yield_hold = False
+            if self._termination is not None:
+                try:
+                    yield_hold = self._termination.road_user_in_path(
+                        np.asarray(next_ego.get("position", [0.0, 0.0]))[:2],
+                        float(next_ego.get("heading", 0.0) or 0.0),
+                        [{"id": st.get("id"),
+                          "speed": float(np.linalg.norm(np.asarray(
+                              st.get("velocity", [0.0, 0.0]), float).reshape(-1)[:2])),
+                          "x": float(np.asarray(st.get("position", [np.nan] * 2), float).reshape(-1)[0]),
+                          "y": float(np.asarray(st.get("position", [np.nan] * 2), float).reshape(-1)[1]),
+                          "heading": float(st.get("heading") or 0.0),
+                          "length": float(st.get("length") or np.nan),
+                          "width": float(st.get("width") or np.nan)}
+                         for st in (self.env.agent_states or [])])
+                except Exception as exc:  # noqa: BLE001 -- a fact we cannot compute keeps the plain rule
+                    logger.warning("yield_hold not computed at frame %d: %s", self.frame, exc)
+                    yield_hold = False
+                if self._epdms_results and self._epdms_results[-1].get("frame") == self.frame:
+                    self._epdms_results[-1]["yield_hold"] = 1.0 if yield_hold else 0.0
 
             # ── 10a1. NavSafe termination, live ─────────────────────────
             # The taxonomy is a pure function of the trace, so it can run one
@@ -1259,6 +1282,7 @@ class Evaluator:
                     driving_direction_ok=direction_ok,
                     goal_reached=self._route.goal_reached(ego_xy_now),
                     signal_hold=signal_hold,
+                    yield_hold=yield_hold,
                     signal_violation=signal_violation,
                     dist_to_stopline_m=self._dist_to_stopline(ego_xy_now))
                 frame_metrics["ego_dev_m"] = self._termination.deviation_m(
@@ -1276,7 +1300,7 @@ class Evaluator:
                 self._navsafe_trace.on_step(
                     env=self.env, frame=self.frame,
                     ego_state=next_ego, collision=bool(collision),
-                    signal_hold=signal_hold)
+                    signal_hold=signal_hold, yield_hold=yield_hold)
 
             if self._reactivity_trace is not None:
                 self._reactivity_trace.record_step(
@@ -1285,6 +1309,7 @@ class Evaluator:
                     control=self._reactivity_control_context,
                     info=info, frame_metrics=frame_metrics,
                     signal_hold=signal_hold,
+                    yield_hold=yield_hold,
                     signal_violation=signal_violation,
                     episode_done=episode_done)
 
@@ -2492,6 +2517,8 @@ class Evaluator:
         # AVERAGE-row entry is therefore the held-frame fraction, not a mean
         # subscore.
         ("signal_hold", "TL_HOLD"),
+        # Likewise the "road user in the ego's path ahead" fact (yield hold).
+        ("yield_hold", "YIELD_HOLD"),
     )
 
     def _save_driving_score_summary(self, output_dir: Path, metrics: Dict[str, Any]) -> None:
