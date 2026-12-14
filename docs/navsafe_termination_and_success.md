@@ -29,7 +29,7 @@ the ego do wrong" — everything countable is an infraction (§2.2).
 | `deadlock` | ego speed < 0.1 m/s for 5 s continuous; frames waiting at a red light, at a stop line, or for a road user in the ego's path ahead (`yield_hold`) do not count, up to 120 s stationary | yes | yes, adds `vehicle_blocked` |
 | `contact_at_fault` | a contact with `at_fault=True` | yes | yes (contact counted by §2.2) |
 | `contact_not_at_fault` | a contact with `at_fault=False` | **no** | yes — ended, but the contact is not counted |
-| `off_drivable` | frame `on_drivable=False` (EPDMS `DAC < 1.0`, map required) | yes | yes, adds `route_dev` |
+| `off_drivable` | frame `on_drivable=False` (EPDMS `DAC < 1.0`: an ego corner outside the lane, intersection and carpark polygons grown by 0.3 m; map required) | yes | yes, adds `route_dev` |
 | `wrong_way` | frame `driving_direction_ok=False` (EPDMS `DDC == 0.0`, > 6 m against traffic, map required) | yes | yes, adds `wrong_way` |
 | `trace_exhausted` | nothing else ended it and elapsed < `t_max` — harness stopped, not the ego | no | yes |
 | `infra_failure` | simulator/renderer error, or no scored frames | no | **no** — `RouteResult` is `None`, status `excluded` |

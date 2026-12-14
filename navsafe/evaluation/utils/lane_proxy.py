@@ -30,6 +30,40 @@ _DEFAULT_LANE_HALF_WIDTH = 1.75  # 3.5m lane
 # drivable-surface layer with no such seams; this buffer approximates it.
 DRIVABLE_AREA_BUFFER_M = 0.3
 
+# Non-lane map surfaces that count as drivable for DAC. NAVSIM's PDM Score
+# (``PDMScorer._calculate_ego_area``) tests the ego corners against
+# ROADBLOCK, INTERSECTION and CARPARK_AREA polygons. The lane union already
+# covers the roadblocks, but not the junction area between lane connectors or
+# a parking apron: a footprint that cut a corner inside a junction was scored
+# off-road (GitHub issue #3, scenario 03b66343e1ac5d68). ``map_features``
+# carries both layers as polygon-only features (py123d_scenario_description).
+DRIVABLE_SURFACE_TYPES = ("INTERSECTION", "CARPARK_AREA")
+
+
+def drivable_surface_polygons(scenario_data: Optional[dict]) -> List[Polygon]:
+    """The INTERSECTION and CARPARK_AREA polygons of ``map_features``.
+
+    These join the lane polygons in the DAC surface
+    (:meth:`DrivableAreaProxy.from_lane_polygons`). Malformed rings are
+    skipped; an invalid ring is repaired with ``buffer(0)``.
+    """
+    polygons: List[Polygon] = []
+    for feature in ((scenario_data or {}).get('map_features') or {}).values():
+        if str(feature.get('type', '')).upper() not in DRIVABLE_SURFACE_TYPES:
+            continue
+        ring = feature.get('polygon')
+        if ring is None:
+            continue
+        ring = np.asarray(ring, dtype=np.float64)
+        if ring.ndim != 2 or ring.shape[0] < 3:
+            continue
+        poly = Polygon(ring[:, :2])
+        if not poly.is_valid:
+            poly = poly.buffer(0.0)
+        if not poly.is_empty:
+            polygons.append(poly)
+    return polygons
+
 
 class LaneProxy:
     """Wraps a scenario lane polyline to provide the MetaDrive lane interface.
@@ -224,6 +258,10 @@ class LaneProxy:
 
 class DrivableAreaProxy:
     """Prepared union of every lane polygon, grown by a seam tolerance.
+
+    The scorers also pass the junction and carpark polygons
+    (:func:`drivable_surface_polygons`), so the union is the lane surface plus
+    the non-lane drivable layers NAVSIM counts.
 
     This is the drivable-area surface the DAC term is scored against. It
     exists because testing corners against lane polygons ONE PIECE AT A TIME

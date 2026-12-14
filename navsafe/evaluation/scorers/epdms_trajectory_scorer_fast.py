@@ -40,6 +40,7 @@ from navsafe.evaluation.scorers.base_scorer import BaseTrajectoryScorer
 from navsafe.evaluation.utils.lane_proxy import (
     DrivableAreaProxy,
     corners_in_drivable_area,
+    drivable_surface_polygons,
 )
 
 logger = logging.getLogger(__name__)
@@ -741,8 +742,18 @@ class EPDMSTrajectoryScorer_Fast(BaseTrajectoryScorer):
     # Drivable area (DAC) — shared with EPDMSLiveScorer
     # ---------------------------------------------------------------
 
+    def _drivable_surfaces(self) -> List[Polygon]:
+        """Junction and carpark polygons that count as drivable for DAC.
+
+        The same layers :func:`drivable_surface_polygons` gives the live
+        scorer, read from the lists ``initialize`` already builds.
+        """
+        return (list(getattr(self, 'intersection_polygons', []))
+                + list(getattr(self, 'carpark_polygons', [])))
+
     def _drivable_area(self) -> Optional[DrivableAreaProxy]:
-        """The prepared union-of-lanes drivable surface, built once.
+        """The prepared drivable surface, built once: lanes plus the junction
+        and carpark polygons (the live scorer's surface, GitHub issue #3).
 
         Lazy rather than eager in ``initialize`` so a caller that assigns
         ``all_lanes`` directly (tests, ad-hoc probes) still gets a proxy;
@@ -750,7 +761,8 @@ class EPDMSTrajectoryScorer_Fast(BaseTrajectoryScorer):
         """
         if not self._drivable_area_built:
             self._drivable_area_proxy = DrivableAreaProxy.from_lane_polygons(
-                poly for _, poly in self.all_lanes)
+                [poly for _, poly in self.all_lanes]
+                + self._drivable_surfaces())
             self._drivable_area_built = True
         return self._drivable_area_proxy
 
@@ -771,8 +783,9 @@ class EPDMSTrajectoryScorer_Fast(BaseTrajectoryScorer):
         return corners_in_drivable_area(
             ego_poly.exterior.coords[:-1],
             self._drivable_area(),
-            lambda: (self.all_lanes[idx][1]
-                     for idx in self._query_nearby_lanes_vec(x, y, 15.0)),
+            lambda: [*(self.all_lanes[idx][1]
+                       for idx in self._query_nearby_lanes_vec(x, y, 15.0)),
+                     *self._drivable_surfaces()],
         )
 
     def _get_ego_polygon(self, x: float, y: float, heading: float) -> Polygon:
@@ -2186,8 +2199,13 @@ class EPDMSLiveScorer:
         # road_network polygons cover those seams, the per-piece proxy does
         # not. NavSim's DAC checks the drivable-surface layer, which this
         # union approximates.
+        # The junction and carpark polygons join the union: NAVSIM's DAC
+        # counts INTERSECTION and CARPARK_AREA as drivable, and without them
+        # a corner in the gap between two lane connectors inside a junction
+        # ended the episode off_drivable (GitHub issue #3).
+        self._drivable_surfaces = drivable_surface_polygons(scenario_data)
         self._drivable_union = DrivableAreaProxy.from_lane_polygons(
-            poly for _, poly in self.all_lanes)
+            [poly for _, poly in self.all_lanes] + self._drivable_surfaces)
 
         # --- Live scoring state ---
         # Motion history for comfort metrics
@@ -2304,10 +2322,11 @@ class EPDMSLiveScorer:
     def _corners_in_drivable_area(self, x: float, y: float, heading: float) -> bool:
         """All four ego corners inside the drivable-area proxy.
 
-        Uses the cached union of lane polygons (see __init__) so a footprint
-        spanning adjacent lane pieces or a junction connector is compliant;
-        falls back to the per-lane corner test when the union is unavailable.
-        Both branches live in the shared
+        Uses the cached union of lane, junction and carpark polygons (see
+        __init__) so a footprint spanning adjacent lane pieces, a junction
+        connector or the junction area between connectors is compliant;
+        falls back to the per-polygon corner test when the union is
+        unavailable. Both branches live in the shared
         :func:`~navsafe.evaluation.utils.lane_proxy.corners_in_drivable_area`
         so the batch scorer's proposal DAC cannot diverge from this one.
         """
@@ -2315,8 +2334,9 @@ class EPDMSLiveScorer:
         return corners_in_drivable_area(
             ego_poly.exterior.coords[:-1],
             self._drivable_union,
-            lambda: (lane.shapely_polygon
-                     for lane in self._query_nearby_lanes(x, y, radius=15.0)),
+            lambda: [*(lane.shapely_polygon
+                       for lane in self._query_nearby_lanes(x, y, radius=15.0)),
+                     *self._drivable_surfaces],
         )
 
     def _check_nc_live(self, ego_pos: np.ndarray, ego_heading: float,
